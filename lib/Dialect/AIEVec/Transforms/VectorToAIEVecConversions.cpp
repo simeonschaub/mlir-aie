@@ -1690,22 +1690,14 @@ struct ConvertMulFToAIEVecMulElemOpPattern
 };
 
 // This pattern replaces `arith.muli` on vectors with
-// `aievec.mul_elem`. This pattern works for AIE2. With `aie2p`, it also takes
-// a 64-lane i16 multiply, as aie::mul on int16 vectors does it on AIE2P: the
-// 64 products into acc32 (one I1024.I1024.ACC2048 multiply), then srs back to
-// i16 (LLVM does not legalize a <64 x i16> multiply or shift). The result is
-// the low 16 bits of each product, as arith.muli wants, for products that fit
-// in i16; srs saturates others.
+// `aievec.mul_elem`. This pattern works for AIE2.
 struct ConvertMulIToAIEVecMulElemOpPattern
     : OpConversionPattern<arith::MulIOp> {
   using OpConversionPattern::OpConversionPattern;
 
   explicit ConvertMulIToAIEVecMulElemOpPattern(MLIRContext *context,
-                                               unsigned shiftParam = 0,
-                                               bool aie2p = false,
-                                               PatternBenefit benefit = 1)
-      : OpConversionPattern(context, benefit), shiftParam(shiftParam),
-        aie2p(aie2p) {}
+                                               unsigned shiftParam = 0)
+      : OpConversionPattern(context), shiftParam(shiftParam) {}
 
   LogicalResult
   matchAndRewrite(arith::MulIOp mulOp, OpAdaptor adaptor,
@@ -1718,21 +1710,14 @@ struct ConvertMulIToAIEVecMulElemOpPattern
     unsigned resultElWidth =
         resultType.getElementType().getIntOrFloatBitWidth();
     unsigned laneSize = getVectorLaneSize(resultType);
-    bool i16x64 =
-        aie2p && laneSize == 64 && resultType.getElementType().isInteger(16) &&
-        getElementTypeOrSelf(adaptor.getLhs().getType()).isInteger(16) &&
-        getElementTypeOrSelf(adaptor.getRhs().getType()).isInteger(16);
 
-    // FIXME: Verify it is not a part of MAC (AIE2P has no 64-lane i16 MAC to
-    // fuse into: such a multiply is lowered whatever its users)
+    // FIXME: Verify it is not a part of MAC
     auto isAddOp = [&](Operation *op) { return isa<arith::AddIOp>(op); };
-    if (!i16x64 && mulOp->hasOneUse() &&
-        llvm::any_of(mulOp->getUsers(), isAddOp))
+    if (mulOp->hasOneUse() && llvm::any_of(mulOp->getUsers(), isAddOp))
       return failure();
 
     // Verify the vector type is supported by AIE2
-    if (!i16x64 &&
-        (laneSize != 32 || (resultElWidth != 16 && resultElWidth != 8)) &&
+    if ((laneSize != 32 || (resultElWidth != 16 && resultElWidth != 8)) &&
         ((laneSize != 16 && laneSize != 32) || resultElWidth != 32))
       return failure();
 
@@ -1740,12 +1725,8 @@ struct ConvertMulIToAIEVecMulElemOpPattern
     auto lval = adaptor.getLhs();
     auto rval = adaptor.getRhs();
 
-    // (the 64-lane i16 multiply takes its i16 operands as they are, widened
-    // or not: there is no 64-lane i8 one)
-    if (!i16x64) {
-      lval = getSourceOfWideningOp(lval).value_or(lval);
-      rval = getSourceOfWideningOp(rval).value_or(rval);
-    }
+    lval = getSourceOfWideningOp(lval).value_or(lval);
+    rval = getSourceOfWideningOp(rval).value_or(rval);
 
     auto lSrcType = cast<VectorType>(lval.getType());
     auto rSrcType = cast<VectorType>(rval.getType());
@@ -1768,7 +1749,7 @@ struct ConvertMulIToAIEVecMulElemOpPattern
       numLanes = 16;
     } else if (isa<IntegerType>(srcElemType) &&
                (bitWidth == 8 || bitWidth == 16)) {
-      numLanes = i16x64 ? 64 : 32;
+      numLanes = 32;
     } else if (isa<IntegerType>(srcElemType) && (bitWidth == 32)) {
       numLanes = 16;
     } else {
@@ -1818,7 +1799,85 @@ struct ConvertMulIToAIEVecMulElemOpPattern
   }
 
   unsigned shiftParam;
-  bool aie2p;
+};
+
+// The operands of the `aievec.mul_elem` that computes `op` on AIE2P, or none if
+// AIE2P has no such multiply. They are the operands of `op`, or the i8 or i16
+// vectors that both of those are sign-extended from.
+static std::optional<std::pair<Value, Value>>
+getAIE2PMulElemOperands(arith::MulIOp op) {
+  auto type = dyn_cast<VectorType>(op.getType());
+  if (!type || type.isScalable() || type.getRank() != 1)
+    return std::nullopt;
+  int64_t lanes = type.getNumElements();
+  Type elemType = type.getElementType();
+  Value lhs = op.getLhs();
+  Value rhs = op.getRhs();
+  if ((lanes == 64 && elemType.isInteger(16)) ||
+      (lanes == 16 && elemType.isInteger(32)) ||
+      (lanes == 32 && elemType.isInteger(8)))
+    return std::make_pair(lhs, rhs);
+  if (lanes != 32 || !(elemType.isInteger(16) || elemType.isInteger(32)))
+    return std::nullopt;
+
+  // The multiply is signed: a zero-extended operand is taken as it is.
+  auto narrow = [](Value v) {
+    auto extOp = skipShapeCastRoundTrip(v).getDefiningOp<arith::ExtSIOp>();
+    return extOp ? extOp.getIn() : v;
+  };
+  Value lhsSrc = narrow(lhs);
+  Value rhsSrc = narrow(rhs);
+  auto srcType = dyn_cast<VectorType>(lhsSrc.getType());
+  if (srcType && srcType.getRank() == 1 && srcType == rhsSrc.getType() &&
+      (srcType.getElementType().isInteger(8) ||
+       srcType.getElementType().isInteger(16)))
+    return std::make_pair(lhsSrc, rhsSrc);
+  if (elemType.isInteger(16))
+    return std::make_pair(lhs, rhs);
+  return std::nullopt;
+}
+
+// This pattern replaces `arith.muli` on vectors with `aievec.mul_elem` on
+// AIE2P, as aie::mul does it: the products go to an accumulator, and an srs
+// takes them back to the width of the result unless they have it already. The
+// srs keeps the low bits of each product, as arith.muli wants, unless the core
+// saturates, which the compiler turns on for a core with an srs marked
+// `saturate`: a product out of range then saturates. A multiply whose result is
+// added is converted as well: AIE2P has no lowering for an integer
+// aievec.mac_elem.
+struct ConvertMulIToAIEVecMulElemOpAIE2PPattern
+    : OpConversionPattern<arith::MulIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arith::MulIOp mulOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto operands = getAIE2PMulElemOperands(mulOp);
+    if (!operands)
+      return failure();
+    auto [lhs, rhs] = *operands;
+    if (lhs == mulOp.getLhs())
+      lhs = adaptor.getLhs();
+    if (rhs == mulOp.getRhs())
+      rhs = adaptor.getRhs();
+
+    Location loc = mulOp.getLoc();
+    auto resultType = cast<VectorType>(mulOp.getType());
+    VectorType accType =
+        getVectorOpDestType(cast<VectorType>(lhs.getType()), /*AIE2=*/true);
+    auto mulElemOp =
+        aievec::MulElemOp::create(rewriter, loc, accType, lhs, rhs);
+    if (accType == resultType) {
+      rewriter.replaceOpWithNewOp<aievec::CastOp>(
+          mulOp, resultType, mulElemOp.getResult(), /*isResAcc=*/false);
+      return success();
+    }
+    auto shift =
+        arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
+    rewriter.replaceOpWithNewOp<aievec::SRSOp>(
+        mulOp, resultType, mulElemOp.getResult(), shift.getResult());
+    return success();
+  }
 };
 
 // This pattern folds an extract + broadcast feeding into an
@@ -7937,6 +7996,13 @@ static SmallVector<int64_t, 5> getAIE2PNativeLanes(Operation *op) {
       lanes.push_back(n);
     return lanes;
   }
+  // An i32 multiply takes 16 lanes, or 32 of operands widened from i8 or i16.
+  if (auto mulOp = dyn_cast<arith::MulIOp>(op)) {
+    if (elemType.isInteger(32) && type.getNumElements() > 16 &&
+        !getAIE2PMulElemOperands(mulOp))
+      return {16};
+    return {};
+  }
   // The tanh and exp2 intrinsics take 16 lanes of accfloat, which f32 maps
   // onto as well as bf16; 32 lanes are taken as two halves. erf is computed
   // with tanh, exp with exp2 on 16 or 32 lanes of bf16 (f32 rounded to it).
@@ -8257,9 +8323,9 @@ static void populateAIEVecV2PConversionPatterns(
                ConvertFMAToAIEVecFMAElemOpAIE2PPattern<math::FmaOp>,
                ConvertMulFToAIEVecMulElemOpAIE2PPattern>(patterns.getContext(),
                                                          /*benefit=*/2);
-  // (before the common one, which does not take AIE2P's 64-lane i16 multiply)
-  patterns.add<ConvertMulIToAIEVecMulElemOpPattern>(
-      patterns.getContext(), /*shiftParam=*/0, /*aie2p=*/true, /*benefit=*/3);
+  // (before the common one, which takes other operands)
+  patterns.add<ConvertMulIToAIEVecMulElemOpAIE2PPattern>(patterns.getContext(),
+                                                         /*benefit=*/3);
   // (before the common ones, which split a 32-lane f32 add or sub in two)
   patterns.add<LowerVectorAddFOpToAIEVecAddElemOp,
                LowerVectorSubFOpToAIEVecSubElemOp>(
@@ -8699,16 +8765,10 @@ configureAIEVecV2PLegalizations(ConversionTarget &target,
     return !isAIE2PFMAElem(fmaOp.getType(), fmaOp.getA(), fmaOp.getB());
   });
 
-  // A 64-lane i16 multiply is lowered whatever its users (an add that takes it
-  // is not a MAC on AIE2P); others keep the AIE2 predicate.
+  // Not the AIE2 predicate: a multiply that AIE2P has no aievec.mul_elem for is
+  // left for LLVM.
   target.addDynamicallyLegalOp<arith::MulIOp>(
-      [](arith::MulIOp op) -> std::optional<bool> {
-        auto type = dyn_cast<VectorType>(op.getType());
-        if (type && type.getRank() == 1 && type.getNumElements() == 64 &&
-            type.getElementType().isInteger(16))
-          return false;
-        return std::nullopt;
-      });
+      [](arith::MulIOp op) { return !getAIE2PMulElemOperands(op); });
 
   // AIE2P-specific legalization for tanh, erf and exp2 with LLVMIR backend
   // bf16 and f32 scalars, and one-, 16- and 32-lane vectors are illegal (uses
